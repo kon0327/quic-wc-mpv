@@ -1,6 +1,6 @@
 # Plán: doladění komprimované skupiny na výstup modelu, tandem QuIC-WC + QuIC-PEFT (2026-11-19)
 
-Stav: **plán, neprovedeno.** Zadal ho uživatel 2026-11-19 („naplánuj experiment s variantami a, b, c po vyřešení
+Stav: **fáze 1 provedena 2026-11-19** (cíl 1, L8/L16), výsledky v [auditu](../audit/2026-11-19-tandem-recovery.md): b funguje, tandem c ne. Původní plán: Zadal ho uživatel 2026-11-19 („naplánuj experiment s variantami a, b, c po vyřešení
 sekvenční kalibrace“). Spustí se až po uzavření sekvenční kalibrace a sondy rozpočtu
 ([audit sekvenční kalibrace](../audit/2026-11-19-sequential-calibration.md)).
 

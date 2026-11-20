@@ -1,0 +1,45 @@
+{
+  "description": "Phase 2 of the 2026-11-19 plan (user): high-budget QuIC-WC for the 46 used DINOv2 MLP layers (blocks 0-22), recipe v2 as group_dinov2_mlp.json (conjugated stride, n=8, K=[1,2], BF16, 3000 steps, depth-scaled LR), corrected bias, full rank, from-scratch L = 64/128. Equal-byte ASVD is evaluated by M4-lite (no ASVD frontier in the fits).",
+  "bias_policies": [
+    "corrected"
+  ],
+  "svd_ranks": [],
+  "asvd_ranks": [],
+  "defaults": {
+    "bias_policy": "corrected",
+    "storage_dtype": "bfloat16",
+    "fit": {
+      "steps": 3000,
+      "lr": 0.03,
+      "eval_every": 100,
+      "max_grad_norm": 1.0,
+      "weight_decay": 0.0,
+      "min_lr_ratio": 0.0,
+      "select_on": "train"
+    },
+    "lr_depth_scaling": {
+      "reference_stages": 16,
+      "power": 0.5
+    }
+  },
+  "experiments": [
+    {
+      "name": "sweep_bc",
+      "bias_policy": "corrected",
+      "rank": "full",
+      "stages_sweep": [
+        64,
+        128
+      ],
+      "left": {
+        "base_size": 8,
+        "orders": [
+          1,
+          2
+        ],
+        "permutation": "stride",
+        "stage_form": "conjugated"
+      }
+    }
+  ]
+}

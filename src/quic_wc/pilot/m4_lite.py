@@ -219,7 +219,15 @@ class Swap:
             else:
                 monitor.weight = original.weight.detach().clone()  # the in-place copy below overwrites it
                 monitor.bias = None if original.bias is None else original.bias.detach().clone()
-                rep = self.asvd[asvd_key(r)]
+                if r["kind"] == "tandem":  # frozen QuIC-WC + QuIC-PEFT output adapter, merged R W_wc
+                    from .tandem import tandem_weight
+
+                    w, b = tandem_weight(r["artifact"], r["adapter"], original.weight.device, original.weight.dtype)
+                    rep = {"weight": w} if b is None else {"weight": w, "bias": b}
+                elif r["kind"] == "asvd":
+                    rep = self.asvd[asvd_key(r)]
+                else:
+                    raise ValueError(f"unknown replacement kind {r['kind']!r}")
                 original.weight.data.copy_(rep["weight"].to(original.weight.device))
                 if "bias" in rep:
                     original.bias.data.copy_(rep["bias"].to(original.bias.device))

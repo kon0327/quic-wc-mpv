@@ -102,3 +102,11 @@ Reference na konci má KL 0.
     vhodná metrika kvality.
   - Ani sekvenční ASVD r256 (31 % bajtů, KL 0.22, shoda s datasetem 63 % proti 84 %) nesplňuje použitelnost.
     Skupina 46 vrstev DINOv2 MLP potřebuje víc než ~1/3 bajtů nebo doladění na výstup modelu.
+
+### Oprava odhadu (2026-11-19 večer)
+
+- **Chybný odhad:** v odpovědi uživateli jsem tvrdil, že fity QuIC-WC s velkým L by trvaly „hodiny na vrstvu“.
+- **Měření:** časy fitů z 18. 11. (b17 fc1 / fc2) jsou L8 32/35 s, L16 46/49 s a L32 81/81 s, tedy zhruba lineárně
+  v L.
+- **Extrapolace (neměřeno):** L64 ≈ 2.5 min a L128 ≈ 5 min na vrstvu, celá skupina 48 vrstev ≈ 2 h, resp. ≈ 4 h.
+- **Pro srovnání bajtů:** L128 má ≈ 13 % bajtů, ASVD r128 15.7 %.

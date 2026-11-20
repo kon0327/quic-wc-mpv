@@ -369,3 +369,21 @@ Navrženo (k rozhodnutí):
   - Nezávislé ASVD k tomu potřebuje 31–63 % bajtů: rank 256 → KL 0.37, rank 512 → KL 0.023.
 - **Plán tandemu a doladění** na výstup modelu (varianty a, b, c a kontrola b+):
   [tandem-recovery-plan.md](tandem-recovery-plan.md). Neprovedeno.
+
+## 16. Aktualizace — 19. 11. 2026 večer: tandem (fáze 1) a vysoké rozpočty WC (fáze 2)
+
+- **Fáze 1, tandem a doladění na příznaky DINOv2** (`quic_wc/pilot/recover.py`, `tandem.py`), audit
+  [audit/2026-11-19-tandem-recovery.md](../audit/2026-11-19-tandem-recovery.md):
+  - Doladění všech parametrů WC (b) snižuje KL izolovaných vrstev 2.4–8.5× a skupiny L16 2.9× (12.3 → 4.2), bez
+    přidaných bajtů.
+  - Tandem s adaptérem QuIC-PEFT (c) je všude horší než b a na skupině KL zhoršuje. Kritérium nesplněno, b+ se
+    nefituje, tandem se v této podobě dál nesleduje.
+  - MSE příznaků DINOv2 je pro skupinu nespolehlivý cíl: a a c snižují chybu příznaků a KL zhoršují. Další doladění
+    proto s cílem KL přes LLM (cíl 2), případně na výstupu projektoru.
+- **Fáze 2** (L64/L128, nezávislé fity + ASVD se stejnými bajty), audit
+  [audit/2026-11-19-wc-high.md](../audit/2026-11-19-wc-high.md), hotovo 2026-11-20:
+  - QuIC vede nad ASVD se stejnými bajty: KL 6.04 vs 9.57 (L64), 1.81 vs 4.32 (L128); 10/10 epizod, 46/46 vrstev.
+  - L128 (12 % bajtů) je lepší než nezávislé ASVD r128 (16 %), ale free = dataset je jen 0.30 (reference 0.84).
+- **Navržený další krok** (čeká na rozhodnutí uživatele): QuIC L128 (případně L64) + doladění b, se sekvenční
+  inicializací a cílem svázaným s KL. Pro férové srovnání i doladěné ASVD. L256 až podle výsledku.
+

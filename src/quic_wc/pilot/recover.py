@@ -1,0 +1,430 @@
+"""Recovery of compressed DINOv2 layers on the featurizer output (tandem experiment, objective 1).
+
+Plan: ``instructions/tandem-recovery-plan.md``. A group (or a single layer) of QuIC-WC replacements from an M4-lite
+plan variant is installed into a copy of the OpenVLA DINOv2 featurizer and trained to reproduce the output patch
+tokens of the unchanged featurizer (``get_intermediate_layers(n={len(blocks)-2})``, what OpenVLA consumes).
+
+Modes (trained parameters; everything else frozen):
+
+* ``none``: no training, only the feature metrics of the initialization (variant 0);
+* ``a``: sigma and bias of every QuIC-WC layer;
+* ``b``: theta (both sides), sigma and bias;
+* ``c``: tandem, frozen QuIC-WC + QuIC-PEFT output adapter per layer (``tandem.py``), bias unchanged.
+
+Stored quantities are BF16 (theta, sigma, bias of QuIC-WC). Training uses FP32 master copies with straight-through
+BF16 rounding in the forward pass, so the trained model equals the exported artifact. The adapter is stored in
+FP32 (QuIC-PEFT construction dtype) and is not rounded.
+
+Data: training frames of the calibration split (``collect_vla`` rule). Whole training episodes (every 10th of the
+sorted training episodes) are held out for the learning-rate choice and early stopping. Validation frames are only
+reported (and later evaluated by M4-lite), never used for a choice.
+
+Usage::
+
+    python -m quic_wc.pilot.recover train --checkpoint <snapshot> --dataset <prepared> --out <dir>
+        --init-plan <m4 plan> --init-variant <name> [--select <layer> ...] --mode none|a|b|c
+        [--lrs 3e-4 1e-3 3e-3 --steps 400 --batch 8 --eval-every 50] --pixel-cache <file>
+    python -m quic_wc.pilot.recover plan --runs <dir> ... --out <plan.json> [--tf-only]
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.nn.utils import parametrize
+
+from .collect_vla import short_name
+
+PREFIX = "vision_backbone.featurizer."
+STORE = torch.bfloat16
+DENSE_BYTES = 2  # BF16 dense reference of byte_ratio
+
+
+def ste(x: torch.Tensor) -> torch.Tensor:
+    """Straight-through BF16 rounding (value of the stored tensor, identity gradient)."""
+    return x + (x.to(STORE).to(x.dtype) - x).detach()
+
+
+class RoundSTE(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return ste(x)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# trainable replacements
+# ----------------------------------------------------------------------------------------------------------
+class WCTrainable(nn.Module):
+    """QuIC-WC layer with trainable sigma/bias (mode a) or theta/sigma/bias (mode b), BF16 straight-through."""
+
+    def __init__(self, q, train_theta: bool, artifact: str) -> None:
+        super().__init__()
+        self.q, self.train_theta, self.artifact = q, train_theta, artifact
+        self.in_features, self.out_features = q.in_features, q.out_features
+        for side in (q.left, q.right):
+            side.theta.requires_grad_(train_theta)
+            if train_theta:
+                parametrize.register_parametrization(side, "theta", RoundSTE())
+        if not train_theta:
+            with torch.no_grad():
+                u, v = q.factors()
+            self.register_buffer("u", u)
+            self.register_buffer("v", v)
+        if q.sigma_gain is not None:  # artifacts fold the gain into sigma; load_compact resets it to 1
+            if not torch.equal(q.sigma_gain.detach(), torch.ones_like(q.sigma_gain)):
+                raise ValueError("expected a unit sigma gain after load_compact")
+            q.sigma_gain.requires_grad_(False)
+        self.sigma = nn.Parameter(q.sigma0.detach().float().clone())
+        self.bias = None if q.bias is None else nn.Parameter(q.bias.detach().float().clone())
+
+    def weight(self) -> torch.Tensor:
+        u, v = self.q.factors() if self.train_theta else (self.u, self.v)
+        return (u * ste(self.sigma)) @ v.transpose(0, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bias = None if self.bias is None else ste(self.bias).to(x.dtype)
+        return F.linear(x, self.weight().to(x.dtype), bias)
+
+    def trainable(self) -> list[nn.Parameter]:
+        ps = [self.sigma] + ([self.bias] if self.bias is not None else [])
+        if self.train_theta:
+            ps += [self.q.left.parametrizations.theta.original, self.q.right.parametrizations.theta.original]
+        return ps
+
+    @torch.no_grad()
+    def export(self, directory: Path, metadata: dict[str, Any]) -> None:
+        from ..checkpoint import load_compact, save_compact
+
+        q = load_compact(self.artifact, device=self.sigma.device)  # fresh copy (parametrized modules do not copy)
+        q.left.theta.copy_(self.q.left.theta)  # parametrized value = BF16-rounded master
+        q.right.theta.copy_(self.q.right.theta)
+        q.sigma0.copy_(ste(self.sigma).to(q.sigma0.dtype))
+        if q.bias is not None:
+            q.bias.copy_(ste(self.bias).to(q.bias.dtype))
+        q.invalidate_cache()
+        save_compact(q, directory, metadata, storage_dtype="bfloat16")
+        back = load_compact(directory, device=self.sigma.device)
+        w = back.decompress(STORE)
+        if not torch.equal(w, self.weight().to(STORE)):
+            raise RuntimeError(f"exported artifact differs from the trained layer ({directory})")
+        if back.decompress_count != 1:
+            raise RuntimeError("unexpected decompress count")
+
+
+class TandemTrainable(nn.Module):
+    """Frozen QuIC-WC weight (as deployed, FP32 reconstruction) with a QuIC-PEFT output adapter."""
+
+    def __init__(self, q) -> None:
+        super().__init__()
+        from .tandem import make_adapter
+
+        self.in_features, self.out_features = q.in_features, q.out_features
+        with torch.no_grad():
+            self.register_buffer("w0", q.reconstruct_weight().float())
+        self.register_buffer("b0", None if q.bias is None else q.bias.detach().clone())
+        self.adapter = make_adapter(q.out_features, q.sigma0.device)
+
+    def weight(self) -> torch.Tensor:
+        from .tandem import rotate_weight
+
+        return rotate_weight(self.adapter, self.w0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight().to(x.dtype), None if self.b0 is None else self.b0.to(x.dtype))
+
+    def trainable(self) -> list[nn.Parameter]:
+        return [self.adapter.parameter]
+
+    @torch.no_grad()
+    def export(self, directory: Path, metadata: dict[str, Any]) -> None:
+        from . import tandem
+
+        tandem.save(self.adapter, directory, metadata)
+
+
+def trainable_layer(name: str, n_blocks: int) -> bool:
+    """Layers whose output reaches the featurizer output (OpenVLA uses block ``n_blocks-2``)."""
+    block = int(name[len(PREFIX):].split(".")[1])
+    return block <= n_blocks - 2
+
+
+def install(student: nn.Module, reps: list[dict[str, Any]], mode: str, n_blocks: int) -> dict[str, nn.Module]:
+    """Install replacements into ``student`` (a featurizer copy); returns the trainable modules by layer name."""
+    from ..checkpoint import load_compact
+
+    trained = {}
+    for r in reps:
+        if r["kind"] != "quic":
+            raise ValueError(f"recovery starts from QuIC-WC replacements, got {r['kind']}")
+        local = r["layer"][len(PREFIX):]
+        parent_name, _, child = local.rpartition(".")
+        parent = student.get_submodule(parent_name)
+        original = getattr(parent, child)
+        q = load_compact(r["artifact"], device=original.weight.device)
+        if mode in ("a", "b", "c") and trainable_layer(r["layer"], n_blocks):
+            module = WCTrainable(q, mode == "b", r["artifact"]) if mode in ("a", "b") else TandemTrainable(q)
+            setattr(parent, child, module)
+            trained[r["layer"]] = module
+        else:  # frozen, exactly as M4-lite deploys it
+            with torch.no_grad():
+                original.weight.copy_(q.decompress(original.weight.dtype))
+                if q.bias is not None:
+                    original.bias.copy_(q.bias.to(original.bias.dtype))
+    return trained
+
+
+# ----------------------------------------------------------------------------------------------------------
+# data
+# ----------------------------------------------------------------------------------------------------------
+def pixels(args: argparse.Namespace, processor, preprocess) -> list[dict[str, Any]]:
+    from .sequential import load_pixels
+
+    if args.pixel_cache and args.pixel_cache.exists():
+        return torch.load(args.pixel_cache)
+    frames = load_pixels(args, processor, preprocess)
+    if args.pixel_cache:
+        args.pixel_cache.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(frames, args.pixel_cache)
+    return frames
+
+
+def split_frames(frames: list[dict[str, Any]], holdout_every: int) -> dict[str, list[int]]:
+    train_eps = sorted({f["episode"] for f in frames if f["split"] == "train"})
+    holdout = set(train_eps[::holdout_every])
+    parts = {"train": [], "holdout": [], "val": []}
+    for i, f in enumerate(frames):
+        parts["val" if f["split"] == "val" else "holdout" if f["episode"] in holdout else "train"].append(i)
+    parts["holdout_episodes"] = sorted(holdout)
+    return parts
+
+
+def features(featurizer: nn.Module, x: torch.Tensor, n_blocks: int) -> torch.Tensor:
+    return featurizer.get_intermediate_layers(x, n={n_blocks - 2})[0]
+
+
+@torch.no_grad()
+def feature_error(student: nn.Module, pix: torch.Tensor, ref: torch.Tensor, idx: list[int], n_blocks: int,
+                  batch: int = 16) -> float:
+    err = norm = 0.0
+    for s in range(0, len(idx), batch):
+        i = torch.tensor(idx[s:s + batch])
+        y = features(student, pix[i].cuda(), n_blocks).float()
+        t = ref[i].float()
+        err += float(((y - t) ** 2).sum())
+        norm += float((t ** 2).sum())
+    return math.sqrt(err / norm)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# training
+# ----------------------------------------------------------------------------------------------------------
+def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: float) -> dict[str, Any]:
+    student = copy.deepcopy(ref_featurizer).eval()
+    student.requires_grad_(False)
+    trained = install(student, reps, args.mode, n_blocks)
+    if args.checkpoint_segments:
+        for m in trained.values():
+            if isinstance(m, WCTrainable):
+                m.q.set_checkpointing(args.checkpoint_segments)
+    params = [p for m in trained.values() for p in m.trainable()]
+    for p in params:
+        p.requires_grad_(True)
+    log: dict[str, Any] = {"lr": lr, "trainable_parameters": sum(p.numel() for p in params), "curve": []}
+    t0 = time.perf_counter()
+    log["init"] = {k: feature_error(student, pix, ref_feats, parts[k], n_blocks) for k in ("holdout", "val")}
+    log["init"]["train"] = feature_error(student, pix, ref_feats, parts["train"][::4], n_blocks)
+    best = {"step": 0, "holdout": log["init"]["holdout"], "state": [p.detach().clone() for p in params]}
+    if args.mode == "none":
+        log.update(best_step=0, best_holdout=best["holdout"], seconds=time.perf_counter() - t0)
+        return {"log": log, "student": student, "trained": trained}
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0, betas=(0.9, 0.999))
+    warm = max(1, int(0.05 * args.steps))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, args.steps - warm))))
+    gen = torch.Generator().manual_seed(args.seed)
+    train_idx = torch.tensor(parts["train"])
+    running = 0.0
+    for step in range(1, args.steps + 1):
+        i = train_idx[torch.randint(len(train_idx), (args.batch,), generator=gen)]
+        y = features(student, pix[i].cuda(), n_blocks).float()
+        t = ref_feats[i].float()
+        loss = ((y - t) ** 2).sum() / (t ** 2).sum()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
+        opt.step()
+        sched.step()
+        running += float(loss)
+        if step % args.eval_every == 0 or step == args.steps:
+            h = feature_error(student, pix, ref_feats, parts["holdout"], n_blocks)
+            log["curve"].append({"step": step, "train_rel_mse": running / args.eval_every, "holdout_rel_l2": h,
+                                 "seconds": time.perf_counter() - t0})
+            print(f"  lr {lr:g} step {step}: train relMSE {running / args.eval_every:.5f} holdout relL2 {h:.5f} "
+                  f"({time.perf_counter() - t0:.0f}s)", flush=True)
+            running = 0.0
+            if h < best["holdout"]:
+                best = {"step": step, "holdout": h, "state": [p.detach().clone() for p in params]}
+    with torch.no_grad():
+        for p, s in zip(params, best["state"]):
+            p.copy_(s)
+    log.update(best_step=best["step"], best_holdout=best["holdout"], seconds=time.perf_counter() - t0,
+               max_memory_gb=torch.cuda.max_memory_allocated() / 2**30)
+    log["final"] = {"val": feature_error(student, pix, ref_feats, parts["val"], n_blocks)}
+    return {"log": log, "student": student, "trained": trained}
+
+
+def train(args: argparse.Namespace) -> None:
+    import tensorflow as tf
+
+    tf.config.set_visible_devices([], "GPU")
+    from transformers import AutoTokenizer
+    from prismatic.extern.hf.modeling_prismatic import OpenVLAForActionPrediction
+    from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
+
+    from .collect import Preprocessor
+    from .m4_lite import METRIC
+    from .run import Context
+
+    torch.manual_seed(args.seed)
+    args.out.mkdir(parents=True, exist_ok=True)
+    if (args.out / "run.json").exists():
+        raise FileExistsError(f"{args.out}/run.json exists")
+    plan = json.loads(args.init_plan.read_text())
+    variant = next(v for v in plan["variants"] if v["name"] == args.init_variant)
+    reps = [dict(r) for r in variant["replacements"] if not args.select or r["layer"] in args.select]
+    if args.select and len(reps) != len(args.select):
+        raise ValueError("--select names a layer missing from the init variant")
+
+    snapshot = args.checkpoint.resolve()
+    vla = OpenVLAForActionPrediction.from_pretrained(snapshot, attn_implementation="flash_attention_2",
+                                                     torch_dtype=torch.bfloat16, low_cpu_mem_usage=True)
+    ref = vla.vision_backbone.featurizer.to("cuda").eval()
+    ref.requires_grad_(False)
+    del vla
+    n_blocks = len(ref.blocks)
+    processor = PrismaticProcessor(PrismaticImageProcessor.from_pretrained(snapshot), AutoTokenizer.from_pretrained(snapshot))
+    frames = pixels(args, processor, Preprocessor(snapshot))
+    parts = split_frames(frames, args.holdout_every)
+    pix = torch.cat([f["pixels"] for f in frames])
+    with torch.inference_mode():
+        ref_feats = torch.cat([features(ref, pix[s:s + 16].cuda(), n_blocks) for s in range(0, len(pix), 16)]).clone()
+    print(f"{len(frames)} frames (train {len(parts['train'])}, holdout {len(parts['holdout'])}, val {len(parts['val'])}),"
+          f" {len(reps)} replacements, mode {args.mode}", flush=True)
+
+    lrs = [0.0] if args.mode == "none" else args.lrs
+    runs, best = [], None
+    for lr in lrs:
+        torch.cuda.reset_peak_memory_stats()
+        res = train_one(args, ref, reps, pix, ref_feats, parts, n_blocks, lr)
+        runs.append(res["log"])
+        if best is None or res["log"]["best_holdout"] < best["log"]["best_holdout"]:
+            if best is not None:
+                del best
+            best = res
+        else:
+            del res
+        torch.cuda.empty_cache()
+    chosen = best["log"]
+    if "final" not in chosen:
+        chosen["final"] = {"val": chosen["init"]["val"]}
+
+    # export (best lr, best step) and the M4-lite replacements
+    out_reps = []
+    for r in reps:
+        m = best["trained"].get(r["layer"])
+        if m is None:
+            out_reps.append(r)
+            continue
+        target = args.out / "layers" / short_name(r["layer"])
+        meta = {"recovered_from": r["artifact"], "mode": args.mode, "lr": chosen["lr"], "best_step": chosen["best_step"],
+                "init_plan": str(args.init_plan), "init_variant": args.init_variant}
+        m.export(target, meta)
+        dense = m.out_features * m.in_features * DENSE_BYTES + m.out_features * DENSE_BYTES
+        new = {k: v for k, v in r.items() if k not in ("pilot_rel_l2", "sequential")}
+        new["recovery"] = {"mode": args.mode, "init_artifact": r["artifact"], "init_pilot_rel_l2": r.get("pilot_rel_l2")}
+        if args.mode == "c":
+            from .tandem import adapter_bytes
+
+            new.update(kind="tandem", adapter=str(target))
+            new["byte_ratio"] = r["byte_ratio"] + adapter_bytes(m.adapter) / dense
+            new["recovery"]["adapter_bytes"] = adapter_bytes(m.adapter)
+        else:
+            new["artifact"] = str(target)
+        # local error of the deployed weight on the calibration tokens (same metric as the pilot fits)
+        ctx = Context(Path(r["calibration"]), "cuda")
+        with torch.no_grad():
+            w = m.weight().to(STORE).float()
+        new["pilot_rel_l2"] = float(ctx.evaluate(w, ctx.weight, r["policy"])[METRIC])
+        del ctx
+        out_reps.append(new)
+    name = args.name or f"rec:{args.mode}:{args.init_variant}" + (f":{'+'.join(short_name(s) for s in args.select)}" if args.select else "")
+    payload = {"created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "name": name,
+               "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+               "frames": {k: len(v) for k, v in parts.items() if k != "holdout_episodes"},
+               "holdout_episodes": parts["holdout_episodes"], "runs": runs, "chosen_lr": chosen["lr"],
+               "chosen": {k: chosen[k] for k in ("lr", "best_step", "best_holdout", "init", "final")},
+               "replacements": out_reps}
+    if args.mode == "c":
+        from .tandem import peft_commit
+
+        payload["quic_peft"] = peft_commit()
+    (args.out / "run.json").write_text(json.dumps(payload, indent=1) + "\n")
+    print(f"chosen lr {chosen['lr']:g}, step {chosen['best_step']}: holdout {chosen['init']['holdout']:.5f} -> "
+          f"{chosen['best_holdout']:.5f}; val {chosen['init']['val']:.5f} -> {chosen['final']['val']:.5f}", flush=True)
+
+
+def plan(args: argparse.Namespace) -> None:
+    variants = [{"name": "reference", "replacements": []}]
+    for d in args.runs:
+        run = json.loads((d / "run.json").read_text())
+        v = {"name": run["name"], "replacements": run["replacements"]}
+        if args.tf_only:
+            v["tf_only"] = True
+        variants.append(v)
+    variants.append({"name": "reference_end", "replacements": []})
+    args.out.write_text(json.dumps({"created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "variants": variants}, indent=1))
+    print(f"{len(variants)} variants -> {args.out}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    t = sub.add_parser("train")
+    t.add_argument("--checkpoint", type=Path, required=True)
+    t.add_argument("--dataset", type=Path, required=True)
+    t.add_argument("--out", type=Path, required=True)
+    t.add_argument("--init-plan", type=Path, required=True)
+    t.add_argument("--init-variant", required=True)
+    t.add_argument("--select", nargs="*", default=[])
+    t.add_argument("--mode", choices=("none", "a", "b", "c"), required=True)
+    t.add_argument("--name")
+    t.add_argument("--lrs", type=float, nargs="+", default=[3e-4, 1e-3, 3e-3])
+    t.add_argument("--steps", type=int, default=400)
+    t.add_argument("--batch", type=int, default=8)
+    t.add_argument("--eval-every", type=int, default=50)
+    t.add_argument("--max-grad-norm", type=float, default=1.0)
+    t.add_argument("--checkpoint-segments", type=int, default=0)
+    t.add_argument("--holdout-every", type=int, default=10)
+    t.add_argument("--pixel-cache", type=Path)
+    t.add_argument("--episodes-per-task", type=int, default=5)
+    t.add_argument("--val-per-task", type=int, default=1)
+    t.add_argument("--frame-stride", type=int, default=10)
+    t.add_argument("--seed", type=int, default=0)
+    p = sub.add_parser("plan")
+    p.add_argument("--runs", type=Path, nargs="+", required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--tf-only", action="store_true")
+    args = parser.parse_args()
+    train(args) if args.command == "train" else plan(args)
+
+
+if __name__ == "__main__":
+    main()
