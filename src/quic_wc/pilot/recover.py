@@ -41,6 +41,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils import parametrize
+from torch.utils.checkpoint import checkpoint
 
 from .collect_vla import short_name
 
@@ -62,7 +63,56 @@ class RoundSTE(nn.Module):
 # ----------------------------------------------------------------------------------------------------------
 # trainable replacements
 # ----------------------------------------------------------------------------------------------------------
-class WCTrainable(nn.Module):
+class Trainable(nn.Module):
+    """Common forward of the trainable replacements.
+
+    ``layer_checkpoint``: the weight construction and the matmul run under ``torch.utils.checkpoint``, so only the
+    layer input is kept and each layer's construction graph exists only during its own backward (many deep QuIC-WC
+    layers in one graph otherwise exceed the GPU next to the 7B LLM). ``frozen`` caches the deployed weight for
+    evaluation passes (one construction per evaluation instead of one per batch); results are identical.
+    """
+
+    layer_checkpoint = False
+    _frozen: tuple[torch.Tensor, torch.Tensor | None] | None = None
+
+    def weight(self) -> torch.Tensor:
+        raise NotImplementedError
+
+    def bias_value(self) -> torch.Tensor | None:
+        raise NotImplementedError
+
+    def _forward(self, x: torch.Tensor) -> torch.Tensor:
+        bias = self.bias_value()
+        return F.linear(x, self.weight().to(x.dtype), None if bias is None else bias.to(x.dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._frozen is not None:
+            w, b = self._frozen
+            return F.linear(x, w.to(x.dtype), None if b is None else b.to(x.dtype))
+        if self.layer_checkpoint and torch.is_grad_enabled():
+            return checkpoint(self._forward, x, use_reentrant=False)
+        return self._forward(x)
+
+
+class frozen:
+    """Context manager: evaluate ``modules`` (Trainable) with their weights built once."""
+
+    def __init__(self, modules) -> None:
+        self.modules = [m for m in modules if isinstance(m, Trainable)]
+
+    def __enter__(self) -> "frozen":
+        with torch.no_grad():
+            for m in self.modules:
+                b = m.bias_value()
+                m._frozen = (m.weight().detach(), None if b is None else b.detach())
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for m in self.modules:
+            m._frozen = None
+
+
+class WCTrainable(Trainable):
     """QuIC-WC layer with trainable sigma/bias (mode a) or theta/sigma/bias (mode b), BF16 straight-through."""
 
     def __init__(self, q, train_theta: bool, artifact: str) -> None:
@@ -89,9 +139,8 @@ class WCTrainable(nn.Module):
         u, v = self.q.factors() if self.train_theta else (self.u, self.v)
         return (u * ste(self.sigma)) @ v.transpose(0, 1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        bias = None if self.bias is None else ste(self.bias).to(x.dtype)
-        return F.linear(x, self.weight().to(x.dtype), bias)
+    def bias_value(self) -> torch.Tensor | None:
+        return None if self.bias is None else ste(self.bias)
 
     def trainable(self) -> list[nn.Parameter]:
         ps = [self.sigma] + ([self.bias] if self.bias is not None else [])
@@ -117,6 +166,91 @@ class WCTrainable(nn.Module):
             raise RuntimeError(f"exported artifact differs from the trained layer ({directory})")
         if back.decompress_count != 1:
             raise RuntimeError("unexpected decompress count")
+
+
+class LowRankTrainable(Trainable):
+    """Rank-r factors ``W = A B^T`` (ASVD layout of ``run.svd_weight``: ``A = U_r diag(s_r)``, ``B = V_r``) and bias,
+    all trainable, BF16 straight-through (stored as BF16, the byte accounting of the ASVD baseline)."""
+
+    def __init__(self, a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None, layer: str) -> None:
+        super().__init__()
+        self.layer = layer
+        self.out_features, self.in_features = a.shape[0], b.shape[0]
+        self.a = nn.Parameter(a.detach().float().clone())
+        self.b = nn.Parameter(b.detach().float().clone())
+        self.bias = None if bias is None else nn.Parameter(bias.detach().float().clone())
+
+    def weight(self) -> torch.Tensor:
+        return ste(self.a) @ ste(self.b).transpose(0, 1)
+
+    def bias_value(self) -> torch.Tensor | None:
+        return None if self.bias is None else ste(self.bias)
+
+    def trainable(self) -> list[nn.Parameter]:
+        return [self.a, self.b] + ([self.bias] if self.bias is not None else [])
+
+    @torch.no_grad()
+    def export(self, directory: Path, metadata: dict[str, Any]) -> None:
+        tensors = {"a": ste(self.a).to(STORE), "b": ste(self.b).to(STORE)}
+        if self.bias is not None:
+            tensors["bias"] = ste(self.bias).to(STORE)
+        save_lowrank(directory, tensors, {"layer": self.layer, **metadata})
+        w, _ = lowrank_weight(directory, self.a.device)
+        if not torch.equal(w, self.weight().to(STORE)):
+            raise RuntimeError(f"exported low-rank artifact differs from the trained layer ({directory})")
+
+
+def save_lowrank(directory: Path, tensors: dict[str, torch.Tensor], metadata: dict[str, Any]) -> None:
+    import hashlib
+
+    from safetensors.torch import save_file
+
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "lowrank.safetensors"
+    if path.exists():
+        raise FileExistsError(path)
+    save_file({k: v.detach().cpu().contiguous() for k, v in tensors.items()}, str(path))
+    payload = {"format": "quic-wc low-rank v1", "rank": int(tensors["a"].shape[1]),
+               "shape": [int(tensors["a"].shape[0]), int(tensors["b"].shape[0])],
+               "tensor_bytes": sum(v.numel() * v.element_size() for v in tensors.values()),
+               "tensor_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "metadata": metadata}
+    (directory / "lowrank.json").write_text(json.dumps(payload, indent=1) + "\n")
+
+
+@torch.no_grad()
+def lowrank_weight(directory: str | Path, device: torch.device | str,
+                   dtype: torch.dtype = STORE) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Deployable dense weight ``A B^T`` (FP32 product of the BF16 factors, then ``dtype``) and the bias."""
+    import hashlib
+
+    from safetensors.torch import load_file
+
+    directory = Path(directory)
+    payload = json.loads((directory / "lowrank.json").read_text())
+    path = directory / "lowrank.safetensors"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != payload["tensor_sha256"]:
+        raise ValueError(f"low-rank tensor SHA256 mismatch in {directory}")
+    t = load_file(str(path), device=str(device))
+    w = (t["a"].float() @ t["b"].float().transpose(0, 1)).to(dtype).contiguous()
+    return w, None if "bias" not in t else t["bias"].to(dtype)
+
+
+def asvd_factors(r: dict[str, Any], device: str = "cuda") -> dict[str, Any]:
+    """BF16 ASVD factors and corrected bias of an M4-lite ``asvd`` replacement, equal to what M4-lite deploys."""
+    from .run import Context, bf16, svd_weight
+
+    ctx = Context(Path(r["calibration"]), device)
+    if ctx.manifest["layer"]["name"] != r["layer"]:
+        raise ValueError(f"{r['calibration']} calibrates {ctx.manifest['layer']['name']}, not {r['layer']}")
+    svd, rank = ctx.asvd(ctx.weight, r["policy"]), int(r["rank"])
+    a, b = bf16(svd.U[:, :rank] * svd.S[:rank]), bf16(svd.V[:, :rank])
+    w = a @ b.T
+    if not torch.equal(w, svd_weight(svd, rank)):
+        raise RuntimeError("factor product differs from run.svd_weight")
+    bias = ctx.bias_hat(bf16(w), ctx.weight, r["policy"])
+    out = {"a": a.cpu(), "b": b.cpu(), "bias": None if bias is None else bias.cpu()}
+    del ctx
+    return out
 
 
 class TandemTrainable(nn.Module):
@@ -230,17 +364,19 @@ def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: f
     student = copy.deepcopy(ref_featurizer).eval()
     student.requires_grad_(False)
     trained = install(student, reps, args.mode, n_blocks)
-    if args.checkpoint_segments:
-        for m in trained.values():
-            if isinstance(m, WCTrainable):
-                m.q.set_checkpointing(args.checkpoint_segments)
+    for m in trained.values():
+        if isinstance(m, WCTrainable) and args.checkpoint_segments:
+            m.q.set_checkpointing(args.checkpoint_segments)
+        if isinstance(m, Trainable):
+            m.layer_checkpoint = args.layer_checkpoint
     params = [p for m in trained.values() for p in m.trainable()]
     for p in params:
         p.requires_grad_(True)
     log: dict[str, Any] = {"lr": lr, "trainable_parameters": sum(p.numel() for p in params), "curve": []}
     t0 = time.perf_counter()
-    log["init"] = {k: feature_error(student, pix, ref_feats, parts[k], n_blocks) for k in ("holdout", "val")}
-    log["init"]["train"] = feature_error(student, pix, ref_feats, parts["train"][::4], n_blocks)
+    with frozen(trained.values()):
+        log["init"] = {k: feature_error(student, pix, ref_feats, parts[k], n_blocks) for k in ("holdout", "val")}
+        log["init"]["train"] = feature_error(student, pix, ref_feats, parts["train"][::4], n_blocks)
     best = {"step": 0, "holdout": log["init"]["holdout"], "state": [p.detach().clone() for p in params]}
     if args.mode == "none":
         log.update(best_step=0, best_holdout=best["holdout"], seconds=time.perf_counter() - t0)
@@ -264,7 +400,8 @@ def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: f
         sched.step()
         running += float(loss)
         if step % args.eval_every == 0 or step == args.steps:
-            h = feature_error(student, pix, ref_feats, parts["holdout"], n_blocks)
+            with frozen(trained.values()):
+                h = feature_error(student, pix, ref_feats, parts["holdout"], n_blocks)
             log["curve"].append({"step": step, "train_rel_mse": running / args.eval_every, "holdout_rel_l2": h,
                                  "seconds": time.perf_counter() - t0})
             print(f"  lr {lr:g} step {step}: train relMSE {running / args.eval_every:.5f} holdout relL2 {h:.5f} "
@@ -277,7 +414,8 @@ def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: f
             p.copy_(s)
     log.update(best_step=best["step"], best_holdout=best["holdout"], seconds=time.perf_counter() - t0,
                max_memory_gb=torch.cuda.max_memory_allocated() / 2**30)
-    log["final"] = {"val": feature_error(student, pix, ref_feats, parts["val"], n_blocks)}
+    with frozen(trained.values()):
+        log["final"] = {"val": feature_error(student, pix, ref_feats, parts["val"], n_blocks)}
     return {"log": log, "student": student, "trained": trained}
 
 
@@ -412,6 +550,7 @@ def main() -> None:
     t.add_argument("--eval-every", type=int, default=50)
     t.add_argument("--max-grad-norm", type=float, default=1.0)
     t.add_argument("--checkpoint-segments", type=int, default=0)
+    t.add_argument("--layer-checkpoint", action="store_true")
     t.add_argument("--holdout-every", type=int, default=10)
     t.add_argument("--pixel-cache", type=Path)
     t.add_argument("--episodes-per-task", type=int, default=5)

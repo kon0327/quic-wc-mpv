@@ -224,6 +224,11 @@ class Swap:
 
                     w, b = tandem_weight(r["artifact"], r["adapter"], original.weight.device, original.weight.dtype)
                     rep = {"weight": w} if b is None else {"weight": w, "bias": b}
+                elif r["kind"] == "lowrank":  # trained BF16 factors (recovered ASVD), A B^T
+                    from .recover import lowrank_weight
+
+                    w, b = lowrank_weight(r["artifact"], original.weight.device, original.weight.dtype)
+                    rep = {"weight": w} if b is None else {"weight": w, "bias": b}
                 elif r["kind"] == "asvd":
                     rep = self.asvd[asvd_key(r)]
                 else:

@@ -120,3 +120,91 @@ def test_rotate_weight_matches_upstream_adapter_forward():
         a.parameter.normal_(0, 0.2)
     w = torch.randn(72, 40, dtype=torch.float32)
     assert torch.allclose(tandem.rotate_weight(a, w), a(w.transpose(0, 1)).transpose(0, 1), atol=1e-5)
+
+
+def lowrank_module():
+    from quic_wc.pilot.recover import LowRankTrainable
+
+    g = torch.Generator().manual_seed(0)
+    a = torch.randn(72, 6, generator=g).to(torch.bfloat16).float()
+    b = torch.randn(40, 6, generator=g).to(torch.bfloat16).float()
+    return LowRankTrainable(a, b, torch.randn(72, generator=g).to(torch.bfloat16).float(), "layer"), a, b
+
+
+def test_lowrank_trainable_init_export_and_swap(tmp_path):
+    from quic_wc.pilot.recover import lowrank_weight
+
+    m, a, b = lowrank_module()
+    assert torch.equal(m.weight(), a @ b.T)
+    params = m.trainable()
+    opt = torch.optim.Adam(params, lr=1e-2)
+    x, y = torch.randn(64, 40), torch.randn(64, 72)
+    for _ in range(5):
+        opt.zero_grad()
+        (m(x) - y).square().mean().backward()
+        opt.step()
+    m.export(tmp_path / "lr", {})  # raises if the reloaded weight differs
+    w, bias = lowrank_weight(tmp_path / "lr", "cpu")
+    assert torch.equal(w, m.weight().to(torch.bfloat16))
+    assert torch.equal(bias, ste(m.bias).to(torch.bfloat16))
+    import json
+    assert json.loads((tmp_path / "lr" / "lowrank.json").read_text())["tensor_bytes"] == 2 * (6 * (72 + 40) + 72)
+    lin = nn.Linear(40, 72).to(torch.bfloat16)
+    parent = nn.Module()
+    parent.fc = lin
+    before = lin.weight.detach().clone()
+    rep = {"layer": "fc", "kind": "lowrank", "artifact": str(tmp_path / "lr")}
+    with Swap(parent, [rep], {}):
+        assert torch.equal(lin.weight, w)
+    assert torch.equal(lin.weight, before)
+
+
+@pytest.mark.parametrize("kind", ["wc", "lowrank"])
+def test_frozen_and_layer_checkpoint_do_not_change_results(tmp_path, kind):
+    from quic_wc.pilot.recover import frozen
+
+    if kind == "wc":
+        path = artifact(tmp_path)
+        m = WCTrainable(load_compact(path), True, str(path))
+    else:
+        m = lowrank_module()[0]
+    x = torch.randn(9, 40)
+    with torch.no_grad():
+        y = m(x)
+    with frozen([m]):
+        assert torch.equal(m(x), y)
+    assert m._frozen is None
+    grads = []
+    for ckpt in (False, True):
+        m.layer_checkpoint = ckpt
+        for p in m.trainable():
+            p.grad = None
+        out = m(x)
+        assert torch.equal(out.detach(), y)
+        out.square().sum().backward()
+        grads.append([p.grad.clone() for p in m.trainable()])
+    for g0, g1 in zip(*grads):
+        assert torch.allclose(g0, g1, rtol=1e-5, atol=1e-6)
+
+
+def test_action_positions_with_right_padding():
+    from quic_wc.pilot.recover_kl import action_logp, make_batch
+
+    patches, vocab = 5, 64
+
+    class Fake(nn.Module):
+        def forward(self, input_ids, attention_mask, pixel_values, use_cache):
+            b, t = input_ids.shape
+            pos = torch.arange(t + patches)
+            logits = torch.nn.functional.one_hot(pos, vocab).float().expand(b, -1, -1) * 10
+            return type("Out", (), {"logits": logits})()
+
+    frames = [{"input_ids": torch.arange(3 + k) + 1, "ref_tokens": torch.arange(7) + 40,
+               "pixel_values": torch.zeros(1, 6, 2, 2)} for k in (0, 4, 2)]
+    ids, mask, _, lengths = make_batch(frames, [0, 1, 2], pad_id=0)
+    assert lengths.tolist() == [9, 13, 11] and mask.sum(1).tolist() == [9, 13, 11]
+    assert torch.equal(ids[0, :9], torch.cat([frames[0]["input_ids"], frames[0]["ref_tokens"][:-1]]))
+    lp = action_logp(Fake(), frames, [0, 1, 2], pad_id=0, device="cpu")
+    # the last 7 positions of each unpadded multimodal sequence (patches + text), as m4_lite logits[0, -7:]
+    for k, n in enumerate([9, 13, 11]):
+        assert lp[k].argmax(-1).tolist() == list(range(n + patches - 7, n + patches))

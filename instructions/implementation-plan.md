@@ -387,3 +387,12 @@ Navrženo (k rozhodnutí):
 - **Navržený další krok** (čeká na rozhodnutí uživatele): QuIC L128 (případně L64) + doladění b, se sekvenční
   inicializací a cílem svázaným s KL. Pro férové srovnání i doladěné ASVD. L256 až podle výsledku.
 
+
+## 17. Aktualizace — 20. 11. 2026: doladění na KL (rozhodnutí uživatele)
+
+- Pokračuje se spojením rozpočtu a doladění: QuIC L64 + b (všechny parametry) s cílem KL akčních tokenů celého OpenVLA
+  (`quic_wc/pilot/recover_kl.py`, LLM zmrazené). Pro férovost se stejně doladí ASVD se stejnými bajty. Kontrolou je
+  doladění na MSE příznaků. Audit: [audit/2026-11-20-kl-recovery.md](../audit/2026-11-20-kl-recovery.md).
+- Tandem s adaptéry se odkládá; případný návrat jako nádstavba laděná na KL.
+- Další krok podle výsledku: L128 + b. L256 až tehdy, když L128 + b nestačí. Sekvenční inicializace je zatím
+  odložená, protože ve fázi 1 po doladění nepřinesla nic (4.23 vs 4.21).
