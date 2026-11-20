@@ -290,18 +290,29 @@ def trainable_layer(name: str, n_blocks: int) -> bool:
     return block <= n_blocks - 2
 
 
-def install(student: nn.Module, reps: list[dict[str, Any]], mode: str, n_blocks: int) -> dict[str, nn.Module]:
-    """Install replacements into ``student`` (a featurizer copy); returns the trainable modules by layer name."""
+def install(student: nn.Module, reps: list[dict[str, Any]], mode: str, n_blocks: int,
+            inits: dict[str, dict[str, Any]] | None = None) -> dict[str, nn.Module]:
+    """Install replacements into ``student`` (a featurizer copy); returns the trainable modules by layer name.
+    ASVD replacements (mode ``b`` only, all used layers) start from ``inits`` (``asvd_factors``)."""
     from ..checkpoint import load_compact
 
     trained = {}
     for r in reps:
-        if r["kind"] != "quic":
-            raise ValueError(f"recovery starts from QuIC-WC replacements, got {r['kind']}")
         local = r["layer"][len(PREFIX):]
         parent_name, _, child = local.rpartition(".")
         parent = student.get_submodule(parent_name)
         original = getattr(parent, child)
+        if r["kind"] == "asvd":
+            if mode != "b" or not trainable_layer(r["layer"], n_blocks):
+                raise ValueError("ASVD recovery supports mode b on layers reaching the featurizer output")
+            f, device = inits[r["layer"]], original.weight.device
+            module = LowRankTrainable(f["a"].to(device), f["b"].to(device),
+                                      None if f["bias"] is None else f["bias"].to(device), r["layer"])
+            setattr(parent, child, module)
+            trained[r["layer"]] = module
+            continue
+        if r["kind"] != "quic":
+            raise ValueError(f"recovery starts from QuIC-WC or ASVD replacements, got {r['kind']}")
         q = load_compact(r["artifact"], device=original.weight.device)
         if mode in ("a", "b", "c") and trainable_layer(r["layer"], n_blocks):
             module = WCTrainable(q, mode == "b", r["artifact"]) if mode in ("a", "b") else TandemTrainable(q)
@@ -360,10 +371,10 @@ def feature_error(student: nn.Module, pix: torch.Tensor, ref: torch.Tensor, idx:
 # ----------------------------------------------------------------------------------------------------------
 # training
 # ----------------------------------------------------------------------------------------------------------
-def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: float) -> dict[str, Any]:
+def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: float, inits=None) -> dict[str, Any]:
     student = copy.deepcopy(ref_featurizer).eval()
     student.requires_grad_(False)
-    trained = install(student, reps, args.mode, n_blocks)
+    trained = install(student, reps, args.mode, n_blocks, inits)
     for m in trained.values():
         if isinstance(m, WCTrainable) and args.checkpoint_segments:
             m.q.set_checkpointing(args.checkpoint_segments)
@@ -440,6 +451,8 @@ def train(args: argparse.Namespace) -> None:
     reps = [dict(r) for r in variant["replacements"] if not args.select or r["layer"] in args.select]
     if args.select and len(reps) != len(args.select):
         raise ValueError("--select names a layer missing from the init variant")
+    inits = {r["layer"]: asvd_factors(r) for r in reps if r["kind"] == "asvd"}  # before the model takes the GPU
+    torch.cuda.empty_cache()
 
     snapshot = args.checkpoint.resolve()
     vla = OpenVLAForActionPrediction.from_pretrained(snapshot, attn_implementation="flash_attention_2",
@@ -461,7 +474,7 @@ def train(args: argparse.Namespace) -> None:
     runs, best = [], None
     for lr in lrs:
         torch.cuda.reset_peak_memory_stats()
-        res = train_one(args, ref, reps, pix, ref_feats, parts, n_blocks, lr)
+        res = train_one(args, ref, reps, pix, ref_feats, parts, n_blocks, lr, inits)
         runs.append(res["log"])
         if best is None or res["log"]["best_holdout"] < best["log"]["best_holdout"]:
             if best is not None:
@@ -482,13 +495,21 @@ def train(args: argparse.Namespace) -> None:
             out_reps.append(r)
             continue
         target = args.out / "layers" / short_name(r["layer"])
-        meta = {"recovered_from": r["artifact"], "mode": args.mode, "lr": chosen["lr"], "best_step": chosen["best_step"],
+        init_ref = r.get("artifact") or {"asvd": r["calibration"], "rank": r["rank"]}
+        meta = {"recovered_from": init_ref, "mode": args.mode, "lr": chosen["lr"], "best_step": chosen["best_step"],
                 "init_plan": str(args.init_plan), "init_variant": args.init_variant}
         m.export(target, meta)
         dense = m.out_features * m.in_features * DENSE_BYTES + m.out_features * DENSE_BYTES
-        new = {k: v for k, v in r.items() if k not in ("pilot_rel_l2", "sequential")}
-        new["recovery"] = {"mode": args.mode, "init_artifact": r["artifact"], "init_pilot_rel_l2": r.get("pilot_rel_l2")}
-        if args.mode == "c":
+        new = {k: v for k, v in r.items() if k not in ("pilot_rel_l2", "sequential", "rank")}
+        new["recovery"] = {"mode": args.mode, "objective": "features", "init_kind": r["kind"],
+                           "init_artifact": r.get("artifact"), "init_rank": r.get("rank"),
+                           "init_pilot_rel_l2": r.get("pilot_rel_l2")}
+        if r["kind"] == "asvd":
+            tensor_bytes = json.loads((target / "lowrank.json").read_text())["tensor_bytes"]
+            if abs(tensor_bytes / dense - r["byte_ratio"]) > 1e-9:
+                raise RuntimeError(f"low-rank bytes {tensor_bytes / dense} differ from the plan {r['byte_ratio']}")
+            new.update(kind="lowrank", artifact=str(target))
+        elif args.mode == "c":
             from .tandem import adapter_bytes
 
             new.update(kind="tandem", adapter=str(target))

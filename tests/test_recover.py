@@ -208,3 +208,21 @@ def test_action_positions_with_right_padding():
     # the last 7 positions of each unpadded multimodal sequence (patches + text), as m4_lite logits[0, -7:]
     for k, n in enumerate([9, 13, 11]):
         assert lp[k].argmax(-1).tolist() == list(range(n + patches - 7, n + patches))
+
+
+def test_install_asvd_replacement_as_lowrank_trainable():
+    from quic_wc.pilot.recover import LowRankTrainable, install
+
+    m, a, b = lowrank_module()
+    block = nn.Module()
+    block.mlp = nn.Module()
+    block.mlp.fc1 = nn.Linear(40, 72)
+    student = nn.Module()
+    student.blocks = nn.ModuleList([block, nn.Module(), nn.Module()])
+    rep = {"layer": "vision_backbone.featurizer.blocks.0.mlp.fc1", "kind": "asvd", "rank": 6}
+    inits = {rep["layer"]: {"a": a, "b": b, "bias": m.bias.detach()}}
+    trained = install(student, [rep], "b", 3, inits)
+    assert isinstance(student.blocks[0].mlp.fc1, LowRankTrainable)
+    assert torch.equal(trained[rep["layer"]].weight(), a @ b.T)
+    with pytest.raises(ValueError):
+        install(student, [rep], "a", 3, inits)

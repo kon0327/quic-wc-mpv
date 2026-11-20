@@ -396,3 +396,9 @@ Navrženo (k rozhodnutí):
 - Tandem s adaptéry se odkládá; případný návrat jako nádstavba laděná na KL.
 - Další krok podle výsledku: L128 + b. L256 až tehdy, když L128 + b nestačí. Sekvenční inicializace je zatím
   odložená, protože ve fázi 1 po doladění nepřinesla nic (4.23 vs 4.21).
+- **Výsledek 20. 11.** (audit [2026-11-20-kl-recovery.md](../audit/2026-11-20-kl-recovery.md)):
+  - QuIC L64 + b vede nad stejně doladěným ASVD r50 2.2× v KL u obou cílů.
+  - Cíl MSE příznaků je lepší než cíl KL; cíl KL se přeučuje a má zploštělé řešení.
+  - Nejlepší QuIC L64 + b s cílem příznaků má KL 1.25 a free = dataset 0.33. To je lepší než QuIC L128 bez doladění
+    (1.81) i ASVD r128 (2.69).
+  - Navrženo: L128 + b s cílem příznaků, delší doladění a nižší LR. Čeká na rozhodnutí uživatele.
