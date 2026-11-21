@@ -402,3 +402,9 @@ Navrženo (k rozhodnutí):
   - Nejlepší QuIC L64 + b s cílem příznaků má KL 1.25 a free = dataset 0.33. To je lepší než QuIC L128 bez doladění
     (1.81) i ASVD r128 (2.69).
   - Navrženo: L128 + b s cílem příznaků, delší doladění a nižší LR. Čeká na rozhodnutí uživatele.
+- **Výsledek 21. 11., delší doladění** (audit [2026-11-20-long-recovery.md](../audit/2026-11-20-long-recovery.md)):
+  - 1500 kroků s cílem příznaků: QuIC L64 má KL 0.83 a free = dataset 0.40 při 6.1 % bajtů. To je lepší než
+    sekvenční ASVD r128 (15.7 %).
+  - Cíl KL je slepá ulička: přeučuje se, strop je ~1.7.
+  - QuIC > ASVD 1.8–2.1×.
+  - Navrženo: L128 + b s cílem příznaků, 1500 kroků, a stejně doladěné ASVD.
