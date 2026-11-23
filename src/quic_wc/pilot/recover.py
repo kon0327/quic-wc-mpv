@@ -33,6 +33,9 @@ import argparse
 import copy
 import json
 import math
+import os
+import signal
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -361,7 +364,7 @@ def feature_error(student: nn.Module, pix: torch.Tensor, ref: torch.Tensor, idx:
     err = norm = 0.0
     for s in range(0, len(idx), batch):
         i = torch.tensor(idx[s:s + batch])
-        y = features(student, pix[i].cuda(), n_blocks).float()
+        y = features(student, pix[i].to(ref.device), n_blocks).float()
         t = ref[i].float()
         err += float(((y - t) ** 2).sum())
         norm += float((t ** 2).sum())
@@ -371,7 +374,28 @@ def feature_error(student: nn.Module, pix: torch.Tensor, ref: torch.Tensor, idx:
 # ----------------------------------------------------------------------------------------------------------
 # training
 # ----------------------------------------------------------------------------------------------------------
+RESUME_EXIT = 75  # Leonardo segment convention: state saved, the next segment continues
+_STOP = {"flag": False}
+
+
+class Interrupted(Exception):
+    pass
+
+
+def request_stop(signum, frame) -> None:  # SIGUSR1 from Slurm (--signal=B:USR1@600), forwarded by the batch shell
+    _STOP["flag"] = True
+
+
+def _save_state(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)  # atomic: a kill during the save leaves the previous state intact
+
+
 def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: float, inits=None) -> dict[str, Any]:
+    """One learning rate. With ``args.state_dir`` the run is resumable: the state (parameters, optimizer, scheduler,
+    sampler generator, log, best state) is saved every ``args.save_every`` steps and on a stop request (SIGUSR1 or
+    ``args.stop_after_step``), after which ``Interrupted`` is raised; a new call continues from the saved step."""
     student = copy.deepcopy(ref_featurizer).eval()
     student.requires_grad_(False)
     trained = install(student, reps, args.mode, n_blocks, inits)
@@ -383,12 +407,15 @@ def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: f
     params = [p for m in trained.values() for p in m.trainable()]
     for p in params:
         p.requires_grad_(True)
+    state_path = None if getattr(args, "state_dir", None) is None else Path(args.state_dir) / "state.pt"
+    resume = state_path is not None and state_path.exists()
     log: dict[str, Any] = {"lr": lr, "trainable_parameters": sum(p.numel() for p in params), "curve": []}
     t0 = time.perf_counter()
-    with frozen(trained.values()):
-        log["init"] = {k: feature_error(student, pix, ref_feats, parts[k], n_blocks) for k in ("holdout", "val")}
-        log["init"]["train"] = feature_error(student, pix, ref_feats, parts["train"][::4], n_blocks)
-    best = {"step": 0, "holdout": log["init"]["holdout"], "state": [p.detach().clone() for p in params]}
+    if not resume:
+        with frozen(trained.values()):
+            log["init"] = {k: feature_error(student, pix, ref_feats, parts[k], n_blocks) for k in ("holdout", "val")}
+            log["init"]["train"] = feature_error(student, pix, ref_feats, parts["train"][::4], n_blocks)
+        best = {"step": 0, "holdout": log["init"]["holdout"], "state": [p.detach().clone() for p in params]}
     if args.mode == "none":
         log.update(best_step=0, best_holdout=best["holdout"], seconds=time.perf_counter() - t0)
         return {"log": log, "student": student, "trained": trained}
@@ -398,10 +425,33 @@ def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: f
         opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, args.steps - warm))))
     gen = torch.Generator().manual_seed(args.seed)
     train_idx = torch.tensor(parts["train"])
-    running = 0.0
-    for step in range(1, args.steps + 1):
+    running, start = 0.0, 1
+    identity = {"lr": lr, "steps": args.steps, "batch": args.batch, "seed": args.seed, "mode": args.mode,
+                "shapes": [tuple(p.shape) for p in params], "layers": list(trained)}
+    if resume:
+        st = torch.load(state_path, map_location=params[0].device)
+        if st["identity"] != identity:
+            raise ValueError(f"saved state {state_path} belongs to another run: {st['identity']} vs {identity}")
+        with torch.no_grad():
+            for p, v in zip(params, st["params"]):
+                p.copy_(v)
+        opt.load_state_dict(st["opt"])
+        sched.load_state_dict(st["sched"])
+        gen.set_state(st["gen"].cpu())  # map_location moved it with the parameters; the sampler generator is CPU
+        log, best, running, start = st["log"], st["best"], st["running"], st["step"] + 1
+        t0 -= st["seconds"]
+        log.setdefault("resumed_at", []).append(st["step"])
+        print(f"  lr {lr:g}: resumed after step {st['step']} ({state_path})", flush=True)
+
+    def save(step: int) -> None:
+        _save_state(state_path, {"identity": identity, "step": step, "params": [p.detach() for p in params],
+                                 "opt": opt.state_dict(), "sched": sched.state_dict(), "gen": gen.get_state(),
+                                 "log": log, "best": best, "running": running,
+                                 "seconds": time.perf_counter() - t0})
+
+    for step in range(start, args.steps + 1):
         i = train_idx[torch.randint(len(train_idx), (args.batch,), generator=gen)]
-        y = features(student, pix[i].cuda(), n_blocks).float()
+        y = features(student, pix[i].to(ref_feats.device), n_blocks).float()
         t = ref_feats[i].float()
         loss = ((y - t) ** 2).sum() / (t ** 2).sum()
         opt.zero_grad(set_to_none=True)
@@ -420,11 +470,18 @@ def train_one(args, ref_featurizer, reps, pix, ref_feats, parts, n_blocks, lr: f
             running = 0.0
             if h < best["holdout"]:
                 best = {"step": step, "holdout": h, "state": [p.detach().clone() for p in params]}
+        if state_path is not None and step < args.steps:
+            stop = _STOP["flag"] or step == getattr(args, "stop_after_step", 0)
+            if stop or (args.save_every and step % args.save_every == 0):
+                save(step)
+            if stop:
+                print(f"  lr {lr:g}: state saved after step {step}, stopping", flush=True)
+                raise Interrupted(step)
     with torch.no_grad():
         for p, s in zip(params, best["state"]):
             p.copy_(s)
     log.update(best_step=best["step"], best_holdout=best["holdout"], seconds=time.perf_counter() - t0,
-               max_memory_gb=torch.cuda.max_memory_allocated() / 2**30)
+               max_memory_gb=torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0)
     with frozen(trained.values()):
         log["final"] = {"val": feature_error(student, pix, ref_feats, parts["val"], n_blocks)}
     return {"log": log, "student": student, "trained": trained}
@@ -446,6 +503,11 @@ def train(args: argparse.Namespace) -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     if (args.out / "run.json").exists():
         raise FileExistsError(f"{args.out}/run.json exists")
+    if args.state_dir is not None:
+        if args.mode == "none" or len(args.lrs) != 1:
+            raise ValueError("--state-dir (resumable run) needs a training mode and exactly one --lrs value")
+        args.state_dir.mkdir(parents=True, exist_ok=True)
+        signal.signal(signal.SIGUSR1, request_stop)
     plan = json.loads(args.init_plan.read_text())
     variant = next(v for v in plan["variants"] if v["name"] == args.init_variant)
     reps = [dict(r) for r in variant["replacements"] if not args.select or r["layer"] in args.select]
@@ -455,7 +517,7 @@ def train(args: argparse.Namespace) -> None:
     torch.cuda.empty_cache()
 
     snapshot = args.checkpoint.resolve()
-    vla = OpenVLAForActionPrediction.from_pretrained(snapshot, attn_implementation="flash_attention_2",
+    vla = OpenVLAForActionPrediction.from_pretrained(snapshot, attn_implementation=args.attn_implementation,
                                                      torch_dtype=torch.bfloat16, low_cpu_mem_usage=True)
     ref = vla.vision_backbone.featurizer.to("cuda").eval()
     ref.requires_grad_(False)
@@ -474,7 +536,11 @@ def train(args: argparse.Namespace) -> None:
     runs, best = [], None
     for lr in lrs:
         torch.cuda.reset_peak_memory_stats()
-        res = train_one(args, ref, reps, pix, ref_feats, parts, n_blocks, lr, inits)
+        try:
+            res = train_one(args, ref, reps, pix, ref_feats, parts, n_blocks, lr, inits)
+        except Interrupted as e:
+            print(f"interrupted after step {e.args[0]}; resume with the same command (exit {RESUME_EXIT})", flush=True)
+            sys.exit(RESUME_EXIT)
         runs.append(res["log"])
         if best is None or res["log"]["best_holdout"] < best["log"]["best_holdout"]:
             if best is not None:
@@ -536,6 +602,8 @@ def train(args: argparse.Namespace) -> None:
 
         payload["quic_peft"] = peft_commit()
     (args.out / "run.json").write_text(json.dumps(payload, indent=1) + "\n")
+    if args.state_dir is not None and (args.state_dir / "state.pt").exists():
+        (args.state_dir / "state.pt").unlink()  # finished and exported; the state is no longer needed
     print(f"chosen lr {chosen['lr']:g}, step {chosen['best_step']}: holdout {chosen['init']['holdout']:.5f} -> "
           f"{chosen['best_holdout']:.5f}; val {chosen['init']['val']:.5f} -> {chosen['final']['val']:.5f}", flush=True)
 
@@ -572,6 +640,11 @@ def main() -> None:
     t.add_argument("--max-grad-norm", type=float, default=1.0)
     t.add_argument("--checkpoint-segments", type=int, default=0)
     t.add_argument("--layer-checkpoint", action="store_true")
+    t.add_argument("--state-dir", type=Path, help="resumable run (one LR): saved state, continue with the same command")
+    t.add_argument("--save-every", type=int, default=250, help="steps between state saves (with --state-dir)")
+    t.add_argument("--stop-after-step", type=int, default=0, help="test: save the state and exit 75 after this step")
+    t.add_argument("--attn-implementation", default="flash_attention_2",
+                   help="LLM attention when loading OpenVLA (only the DINOv2 featurizer is used here)")
     t.add_argument("--holdout-every", type=int, default=10)
     t.add_argument("--pixel-cache", type=Path)
     t.add_argument("--episodes-per-task", type=int, default=5)

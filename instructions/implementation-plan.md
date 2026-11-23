@@ -408,3 +408,10 @@ Navrženo (k rozhodnutí):
   - Cíl KL je slepá ulička: přeučuje se, strop je ~1.7.
   - QuIC > ASVD 1.8–2.1×.
   - Navrženo: L128 + b s cílem příznaků, 1500 kroků, a stejně doladěné ASVD.
+
+## 18. Aktualizace — 23. 11. 2026: L128/L256 na příznaky (rozhodnutí uživatele)
+
+- Cíl KL se opouští. QuIC L128 a L256 doladěné na příznaky v délkách 1500/3000/6000 kroků, reference ASVD r256.
+- Poběží paralelně na Leonardo Booster (4× A100), způsob dodá uživatel. Zatím nespuštěno.
+- Plán, otevřené body (LR, férovost při stejných bajtech, resume) a přenos dat:
+  [audit/2026-11-23-l128-l256-plan.md](../audit/2026-11-23-l128-l256-plan.md).

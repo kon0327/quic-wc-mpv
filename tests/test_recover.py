@@ -226,3 +226,54 @@ def test_install_asvd_replacement_as_lowrank_trainable():
     assert torch.equal(trained[rep["layer"]].weight(), a @ b.T)
     with pytest.raises(ValueError):
         install(student, [rep], "a", 3, inits)
+
+
+def test_resumed_training_equals_uninterrupted(tmp_path):
+    import argparse
+
+    from quic_wc.pilot.recover import Interrupted, train_one
+
+    path = artifact(tmp_path)
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.fc1 = nn.Linear(40, 72)
+
+    class Feat(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([Block(), nn.Identity(), nn.Identity()])
+
+        def get_intermediate_layers(self, x, n):
+            return [self.blocks[0].mlp.fc1(x.float())]
+
+    g = torch.Generator().manual_seed(1)
+    pix = torch.randn(40, 40, generator=g)
+    ref_feats = torch.randn(40, 72, generator=g)
+    parts = {"train": list(range(30)), "holdout": list(range(30, 35)), "val": list(range(35, 40))}
+    reps = [{"layer": "vision_backbone.featurizer.blocks.0.mlp.fc1", "kind": "quic", "artifact": str(path)}]
+
+    def args(state_dir=None, stop=0):
+        return argparse.Namespace(mode="b", checkpoint_segments=0, layer_checkpoint=False, steps=9, batch=4,
+                                  eval_every=2, max_grad_norm=1.0, seed=0, state_dir=state_dir, save_every=4,
+                                  stop_after_step=stop)
+
+    full = train_one(args(), Feat(), reps, pix, ref_feats, parts, 3, 1e-2)
+    state = tmp_path / "state"
+    state.mkdir()
+    with pytest.raises(Interrupted):
+        train_one(args(state, stop=5), Feat(), reps, pix, ref_feats, parts, 3, 1e-2)
+    assert (state / "state.pt").exists()
+    resumed = train_one(args(state), Feat(), reps, pix, ref_feats, parts, 3, 1e-2)
+    assert resumed["log"]["resumed_at"] == [5]
+    strip = lambda c: [{k: v for k, v in e.items() if k != "seconds"} for e in c]  # noqa: E731
+    assert strip(resumed["log"]["curve"]) == strip(full["log"]["curve"])
+    assert resumed["log"]["best_step"] == full["log"]["best_step"]
+    for a, b in zip(full["trained"].values(), resumed["trained"].values()):
+        for p, q in zip(a.trainable(), b.trainable()):
+            assert torch.equal(p, q)
+    with pytest.raises(ValueError):  # a state of another run is refused
+        torch.save({**torch.load(state / "state.pt"), "identity": {}}, state / "state.pt")
+        train_one(args(state), Feat(), reps, pix, ref_feats, parts, 3, 1e-2)
