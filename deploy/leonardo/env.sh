@@ -12,14 +12,16 @@ check_image() { (cd "$Q/images" && sha256sum --check --quiet quic-wc.sif.sha256)
 
 # wc_exec CODE_DIR WRITABLE_AREA -- command...
 #   WRITABLE_AREA: path relative to $Q/artifacts (e.g. pilot/2026-11-25-leo-recovery), bound writable at the same
-#   relative path, so outputs and plans keep the local relative layout (artifacts/pilot/...).
+#   relative path, so outputs and plans keep the local relative layout (artifacts/pilot/...); it must exist.
+#   The function ends with `exec singularity`: ALWAYS call it in the background (`wc_exec ... & pid=$!`), so that
+#   $! is the singularity process itself (signals such as USR1 then reach the containerised trainer) and the
+#   calling shell survives.
 wc_exec() {
     local code=$1 area=$2; shift 3
-    mkdir -p "$Q/artifacts/$area"
     SINGULARITYENV_CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-}" \
-    SINGULARITYENV_OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}" \
+    SINGULARITYENV_OMP_NUM_THREADS="${OMP_THREADS:-${SLURM_CPUS_PER_TASK:-8}}" \
     SINGULARITYENV_PYTHONPATH=/code/src:/code/external/openvla \
-    singularity exec --cleanenv --no-home --nv \
+    exec singularity exec --cleanenv --no-home --nv \
         --bind "$Q/artifacts:/work/artifacts:ro" \
         --bind "$Q/artifacts/$area:/work/artifacts/$area" \
         --bind "$MODEL:$CK:ro" --bind "$Q/datasets:/datasets:ro" --bind "$code:/code:ro" \

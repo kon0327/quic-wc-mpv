@@ -1,6 +1,6 @@
 #!/bin/bash
 # Local: upload the current code (src, configs, external/openvla, deploy/leonardo) to $Q/code/<id> and the deploy
-# scripts to $Q/deploy. <id> = git short SHA, plus -dirty-<hash of the diff> for an uncommitted tree. Prints <id>.
+# scripts to $Q/deploy (mirrored, --delete). <id> = git short SHA, plus -dirty-<hash of the diff> for an uncommitted tree. Prints <id>.
 set -euo pipefail
 LSSHOPT=${LSSHOPT:?path to the ssh-options wrapper (see LEONARDO_AGENT_GUIDE.md)}
 REMOTE=jkonecny@login.leonardo.cineca.it:/leonardo_work/AIFAC_P02_1601/jkonecny/quic-wc
@@ -17,5 +17,7 @@ rsync -a --exclude __pycache__ --exclude '*.pyc' external/openvla "$stage/$id/ex
 rsync -a deploy/leonardo/ "$stage/$id/deploy/"
 git rev-parse HEAD > "$stage/$id/GIT_COMMIT"
 rsync -a -e "$LSSHOPT" "$stage/$id" "$REMOTE/code/"
-rsync -a -e "$LSSHOPT" deploy/leonardo/ "$REMOTE/deploy/"
+# $Q/deploy mirrors deploy/leonardo exactly (files removed locally are removed there). --delete is limited to
+# this one directory of this project; the snapshot code/<id> is a new directory and is never overwritten.
+rsync -a --delete -e "$LSSHOPT" deploy/leonardo/ "$REMOTE/deploy/"
 echo "$id"

@@ -17,10 +17,11 @@ code=$Q/code/${1:?code id}; area=${2:?area}; plan=${3:?plan}; name=${4:?out name
 check_image
 admin=$Q/runs/m4-$name; mkdir -p "$admin"; echo "$SLURM_JOB_ID" >> "$admin/job-ids.txt"
 record_inputs "$admin" "$Q/$plan"
+mkdir -p "$Q/artifacts/$area"
 set +e
 wc_exec "$code" "$area" -- python -m quic_wc.pilot.m4_lite run --checkpoint "$CK" --dataset "$DS" --plan "$plan" \
-    --out "artifacts/$area/$name"
-rc=$?
+    --out "artifacts/$area/$name" &
+wait $!; rc=$?
 set -e
 echo "$SLURM_JOB_ID $rc" >> "$admin/exit-codes.txt"
 [[ $rc -eq 0 ]] && echo "QUIC-WC M4 PASS" || echo "QUIC-WC M4 FAILED rc=$rc"
