@@ -13,9 +13,11 @@
 #   sbatch -A aifac_p02_1601 deploy/m4.sbatch <code_id> <area> <plan (relative to /work)> <out name>
 set -euo pipefail
 . "${SLURM_SUBMIT_DIR:?}/deploy/env.sh"
-code=$Q/code/${1:?code id}; area=${2:?area}; plan=${3:?plan}; name=${4:?out name}
+code_id=${1:?code id}; area=${2:?area}; plan=${3:?plan}; name=${4:?out name}
 check_image
 admin=$Q/runs/m4-$name; mkdir -p "$admin"; echo "$SLURM_JOB_ID" >> "$admin/job-ids.txt"
+code=$admin/code-$SLURM_JOB_ID  # private copy: snapshots in $Q/code may be pruned by upload-code.sh
+cp -a "$Q/code/$code_id" "$code"
 record_inputs "$admin" "$Q/$plan"
 mkdir -p "$Q/artifacts/$area"
 set +e

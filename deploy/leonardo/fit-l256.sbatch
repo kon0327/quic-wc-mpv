@@ -14,10 +14,12 @@
 #                    <code_id> <area> [per_task=4] [grid=configs/group_dinov2_mlp_l256.json]
 set -uo pipefail
 . "${SLURM_SUBMIT_DIR:?}/deploy/env.sh"
-code=$Q/code/${1:?code id}; area=${2:?area under artifacts, e.g. pilot/2026-11-25-wc-l256}
+code_id=${1:?code id}; area=${2:?area under artifacts, e.g. pilot/2026-11-25-wc-l256}
 per=${3:-4}; grid=${4:-configs/group_dinov2_mlp_l256.json}
 check_image || { echo "QUIC-WC FIT FAILED: image hash"; exit 1; }
 admin=$Q/runs/fits-$(basename "$area"); mkdir -p "$admin"
+code=$admin/code-$SLURM_JOB_ID  # private copy: snapshots in $Q/code may be pruned by upload-code.sh
+cp -a "$Q/code/$code_id" "$code" || { echo "QUIC-WC FIT FAILED: no code snapshot $code_id"; exit 1; }
 first=$(( SLURM_ARRAY_TASK_ID * per ))
 mapfile -t cals < <(sed -n "$((first + 1)),$((first + per))p" "$code/deploy/layers.txt")
 threads=$(( ${SLURM_CPUS_PER_TASK:-8} / ${#cals[@]} )); (( threads >= 1 )) || threads=1
