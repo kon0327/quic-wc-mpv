@@ -1,0 +1,44 @@
+{
+  "description": "Leonardo smoke 2026-11-25: timing of the L256 fit (s per 100 steps, parallel layers per GPU). Same as group_dinov2_mlp_l256.json but 300 steps, eval every 100. Not a result.",
+  "bias_policies": [
+    "corrected"
+  ],
+  "svd_ranks": [],
+  "asvd_ranks": [],
+  "defaults": {
+    "bias_policy": "corrected",
+    "storage_dtype": "bfloat16",
+    "fit": {
+      "steps": 300,
+      "lr": 0.03,
+      "eval_every": 100,
+      "max_grad_norm": 1.0,
+      "weight_decay": 0.0,
+      "min_lr_ratio": 0.0,
+      "select_on": "train"
+    },
+    "lr_depth_scaling": {
+      "reference_stages": 16,
+      "power": 0.5
+    }
+  },
+  "experiments": [
+    {
+      "name": "sweep_bc",
+      "bias_policy": "corrected",
+      "rank": "full",
+      "stages_sweep": [
+        256
+      ],
+      "left": {
+        "base_size": 8,
+        "orders": [
+          1,
+          2
+        ],
+        "permutation": "stride",
+        "stage_form": "conjugated"
+      }
+    }
+  ]
+}
