@@ -1,0 +1,2 @@
+# Production 2026-11-25: QuIC L256, feature objective, mode b, LR 1.5e-4 (user 2026-11-23), 1500 steps. One run per GPU (K=1).
+feat_quic_L256_1500 --checkpoint /models/openvla-7b-finetuned-libero-10 --dataset /datasets/libero_10/1.0.0/prepared --pixel-cache artifacts/pilot/2026-11-19-tandem/pixels.pt --init-plan artifacts/pilot/2026-11-25-wc-l256/m4_plan.json --mode b --eval-every 50 --init-variant dinov2_mlp:quic:L256 --lrs 1.5e-4 --steps 1500 --layer-checkpoint --checkpoint-segments 8 --name leo:feat:quic:L256:1500
