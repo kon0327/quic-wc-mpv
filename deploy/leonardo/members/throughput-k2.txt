@@ -1,0 +1,4 @@
+# Throughput smoke 2026-11-25: K=2 QuIC L128 runs on one GPU, 30 steps each (s/step from train.log).
+# (time per 10 steps from the "(Ns)" stamps between evaluations)
+tp2_quic_L128_1 --checkpoint /models/openvla-7b-finetuned-libero-10 --dataset /datasets/libero_10/1.0.0/prepared --pixel-cache artifacts/pilot/2026-11-19-tandem/pixels.pt --init-plan artifacts/pilot/2026-11-19-wc-high/m4_plan.json --mode b --init-variant dinov2_mlp:quic:L128 --lrs 1e-4 --steps 30 --eval-every 10 --layer-checkpoint --checkpoint-segments 8 --seed 1 --name tp2:quic:L128:1
+tp2_quic_L128_2 --checkpoint /models/openvla-7b-finetuned-libero-10 --dataset /datasets/libero_10/1.0.0/prepared --pixel-cache artifacts/pilot/2026-11-19-tandem/pixels.pt --init-plan artifacts/pilot/2026-11-19-wc-high/m4_plan.json --mode b --init-variant dinov2_mlp:quic:L128 --lrs 1e-4 --steps 30 --eval-every 10 --layer-checkpoint --checkpoint-segments 8 --seed 2 --name tp2:quic:L128:2

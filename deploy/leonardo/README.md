@@ -41,9 +41,11 @@ bash deploy/submit-recover.sh new <label> <code_id> pilot/2026-11-25-leo-recover
 #       --checkpoint-segments 8 --attn-implementation sdpa --name <name>        (vše na jednom řádku)
 bash deploy/submit-recover.sh continue runs/<pack>          # po pádu: členové navážou ze svého stavu
 touch runs/<pack>/STOP                                      # zastavit řetěz po aktuálním segmentu
-sbatch -A aifac_p02_1601 deploy/m4.sbatch <code_id> <area> <plan> <out>
+sbatch -A aifac_p02_1601 deploy/m4.sbatch <code_id> <area> <plan> <out> [--only <variant>... --max-frames N]
 bash deploy/status.sh
 ```
+
+Soubory členů balíků jsou verzované v `members/` (na Leonardu `$Q/deploy/members/`).
 
 **Řetěz balíku** (`recover-pack.sbatch`, 6 h, `--signal=B:USR1@600`):
 - Segment nejdřív odešle nástupce (`afterany`) a spustí všechny nedokončené členy paralelně.
