@@ -8,6 +8,9 @@ Q=${Q:-$WORK/jkonecny/quic-wc}
 BASE=$WORK/jkonecny/openvla-quic-pilot/images/openvla-quic.sif
 BASE_SHA=92ef01b8ff4fe9bb1ddb10f2c896937ffe5fe5a4703139dd6983d7d802c2ec45
 TFDS=tensorflow-datasets==4.9.3
+# tensorflow-metadata pinned to the local, verified env: newer releases need protobuf>=5.26 (runtime_version),
+# the base image has protobuf 4.25 under tensorflow-cpu 2.15.
+TFMD=tensorflow-metadata==1.17.2
 FA_VERSION=2.5.5
 cd "$Q"
 export SINGULARITY_CACHEDIR=$Q/build/cache SINGULARITY_TMPDIR=$Q/build/tmp
@@ -31,7 +34,8 @@ singularity exec --cleanenv --no-home --writable --pwd / build/rootfs /bin/bash 
     echo \"torch \$tv abi \$abi python \$py -> \$wheel\"
     python -m pip install --no-cache-dir --no-deps \
         https://github.com/Dao-AILab/flash-attention/releases/download/v${FA_VERSION}/\$wheel
-    python -m pip install --no-cache-dir einops ${TFDS}
+    # ninja: declared runtime dependency of flash-attn (skipped by --no-deps above); pip check fails without it.
+    python -m pip install --no-cache-dir einops ninja ${TFDS} ${TFMD}
     python -m pip check
     python -c 'import importlib.util as u; assert u.find_spec(\"flash_attn\") and u.find_spec(\"flash_attn_2_cuda\")'
     python -c 'import tensorflow_datasets, tensorflow, transformers, timm, torch, safetensors, prismatic.extern.hf.modeling_prismatic; print(\"imports ok\", torch.__version__, transformers.__version__)'
@@ -44,7 +48,7 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 export HF_HOME=/tmp/huggingface XDG_CACHE_HOME=/tmp/cache TF_CPP_MIN_LOG_LEVEL=2
 ENV
 mkdir -p build/rootfs/code build/rootfs/work build/rootfs/models build/rootfs/datasets
-printf 'base=%s\nbase_sha256=%s\nadded=flash-attn %s (prebuilt wheel), %s\n' "$BASE" "$BASE_SHA" "$FA_VERSION" "$TFDS" \
+printf 'base=%s\nbase_sha256=%s\nadded=flash-attn %s (prebuilt wheel), %s, %s\n' "$BASE" "$BASE_SHA" "$FA_VERSION" "$TFDS" "$TFMD" \
     > build/rootfs/opt/quic-wc-sources.txt
 singularity build "$image" build/rootfs
 singularity exec --cleanenv --no-home "$image" python -c 'import tensorflow_datasets, transformers; print("image ok")'
